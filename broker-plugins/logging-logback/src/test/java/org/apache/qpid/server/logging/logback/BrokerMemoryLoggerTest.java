@@ -34,10 +34,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.LoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.Context;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -62,6 +66,8 @@ import org.apache.qpid.test.utils.UnitTestBase;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class BrokerMemoryLoggerTest extends UnitTestBase
 {
+    private static final int STARTUP_FAILURE_BUFFER_CAPACITY = 8;
+
     private final ConfiguredObjectRecord _brokerEntry = mock(ConfiguredObjectRecord.class);
     private final UUID _brokerId = UUID.randomUUID();
     private TaskExecutor _taskExecutor;
@@ -85,7 +91,8 @@ public class BrokerMemoryLoggerTest extends UnitTestBase
                 Broker.NAME, getTestName());
 
         when(_brokerEntry.getAttributes()).thenReturn(attributesMap);
-        when(_brokerEntry.getParents()).thenReturn(Collections.singletonMap(SystemConfig.class.getSimpleName(), _systemConfig.getId()));
+        when(_brokerEntry.getParents()).thenReturn(
+                Collections.singletonMap(SystemConfig.class.getSimpleName(), _systemConfig.getId()));
         final GenericRecoverer recoverer = new GenericRecoverer(_systemConfig);
         recoverer.recover(Collections.singletonList(_brokerEntry), false);
     }
@@ -119,6 +126,51 @@ public class BrokerMemoryLoggerTest extends UnitTestBase
     {
         doMemoryLoggerLimitsTest(BrokerMemoryLogger.MAX_RECORD_LIMIT + 1, BrokerMemoryLogger.MAX_RECORD_LIMIT);
         doMemoryLoggerLimitsTest(0, 1);
+    }
+
+    @Test
+    public void testOwnFailedStartupCanAllocateAFreshRecorder()
+    {
+        final Broker<?> broker = _systemConfig.getContainer(Broker.class);
+        final AtomicBoolean fail = new AtomicBoolean(true);
+        final BrokerMemoryLoggerImpl logger = new BrokerMemoryLoggerImpl(
+                Map.of(ConfiguredObject.NAME, getTestName(),
+                        BrokerMemoryLogger.MAX_RECORDS, STARTUP_FAILURE_BUFFER_CAPACITY), broker)
+        {
+            @Override
+            protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
+            {
+                return new RecordEventAppender(getMaxRecords())
+                {
+                    @Override
+                    public void start()
+                    {
+                        super.start();
+                        if (fail.getAndSet(false))
+                        {
+                            throw new IllegalStateException("Memory startup failed after buffer allocation");
+                        }
+                    }
+                };
+            }
+        };
+        try
+        {
+            logger.open();
+            assertEquals(State.ERRORED, logger.getState());
+            assertNull(logger.getAppender());
+            assertTrue(logger.getLogEntries(0).isEmpty());
+
+            logger.open();
+            assertEquals(State.ACTIVE, logger.getState());
+            assertNotNull(logger.getAppender());
+            assertTrue(logger.getAppender().isStarted());
+            assertTrue(logger.getLogEntries(0).isEmpty());
+        }
+        finally
+        {
+            logger.delete();
+        }
     }
 
     @Test

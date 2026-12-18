@@ -64,22 +64,25 @@ public class BrokerConsoleLoggerImpl extends AbstractBrokerLogger<BrokerConsoleL
     }
 
     @Override
-    protected Appender<ILoggingEvent> createAppenderInstance(Context context)
+    protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
     {
-        ConsoleAppender<ILoggingEvent> consoleAppender = new ConsoleAppender<>();
+        final ConsoleAppender<ILoggingEvent> appender = new ConsoleAppender<>();
+        if (_consoleStreamTarget == ConsoleStreamTarget.STDERR)
+        {
+            appender.setTarget("System.err");
+        }
+        return appender;
+    }
 
+    @Override
+    protected void configureAppenderInstance(final Context context, final Appender<ILoggingEvent> appender)
+    {
         final PatternLayoutEncoder encoder = new PatternLayoutEncoder();
         encoder.setPattern(getLayout());
         encoder.setContext(context);
+        ((ConsoleAppender<ILoggingEvent>) appender).setEncoder(encoder);
         encoder.start();
-
-        if (_consoleStreamTarget == ConsoleStreamTarget.STDERR)
-        {
-            consoleAppender.setTarget("System.err");
-        }
-        consoleAppender.setEncoder(encoder);
-
-        return consoleAppender;
+        AppenderUtils.requireStarted(encoder, "console encoder");
     }
 
     @SuppressWarnings("unused")

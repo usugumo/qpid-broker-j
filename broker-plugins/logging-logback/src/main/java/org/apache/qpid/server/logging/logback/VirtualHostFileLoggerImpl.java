@@ -72,15 +72,6 @@ public class VirtualHostFileLoggerImpl extends AbstractVirtualHostLogger<Virtual
     }
 
     @Override
-    protected void postResolveChildren()
-    {
-        _rolloverWatcher = new RolloverWatcher(getFileName());
-        _rolledPolicyExecutor = Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("RolledFileScanner-" + getName()));
-
-        super.postResolveChildren();
-    }
-
-    @Override
     protected void validateChange(ConfiguredObject<?> proxyForValidation, Set<String> changedAttributes)
     {
         super.validateChange(proxyForValidation, changedAttributes);
@@ -163,16 +154,6 @@ public class VirtualHostFileLoggerImpl extends AbstractVirtualHostLogger<Virtual
     }
 
     @Override
-    public void stopLogging()
-    {
-        super.stopLogging();
-        if (_rolledPolicyExecutor != null)
-        {
-            _rolledPolicyExecutor.shutdown();
-        }
-    }
-
-    @Override
     public RollingPolicyDecorator.RolloverListener getRolloverListener()
     {
         return _rolloverWatcher;
@@ -185,11 +166,43 @@ public class VirtualHostFileLoggerImpl extends AbstractVirtualHostLogger<Virtual
     }
 
     @Override
-    protected Appender<ILoggingEvent> createAppenderInstance(Context loggerContext)
+    protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
     {
-        final RollingFileAppender<ILoggingEvent> appender = new RollingFileAppender<>();
-        AppenderUtils.configureRollingFileAppender(this, loggerContext, appender);
-        return appender;
+        return new RollingFileAppender<>();
     }
+
+    @Override
+    protected void configureAppenderInstance(final Context context, final Appender<ILoggingEvent> appender)
+    {
+        final RolloverWatcher previousWatcher = _rolloverWatcher;
+        final ScheduledExecutorService previousExecutor = _rolledPolicyExecutor;
+        final RolloverWatcher watcher = new RolloverWatcher(getFileName());
+        final ScheduledExecutorService executor = createRolloverExecutor();
+        addAppenderCleanup(appender, executor::shutdown);
+        addAppenderCommit(appender, () ->
+        {
+            _rolloverWatcher = watcher;
+            _rolledPolicyExecutor = executor;
+        });
+        addAppenderRollback(appender, () ->
+        {
+            if (_rolloverWatcher == watcher)
+            {
+                _rolloverWatcher = previousWatcher;
+            }
+            if (_rolledPolicyExecutor == executor)
+            {
+                _rolledPolicyExecutor = previousExecutor;
+            }
+        });
+        AppenderUtils.configureRollingFileAppender(this, context, (RollingFileAppender<ILoggingEvent>) appender,
+                watcher, executor);
+    }
+
+    protected ScheduledExecutorService createRolloverExecutor()
+    {
+        return Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("RolledFileScanner-" + getName()));
+    }
+
 
 }

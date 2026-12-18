@@ -31,6 +31,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,6 +41,8 @@ import java.net.InetSocketAddress;
 import java.security.Principal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -49,6 +52,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.security.auth.Subject;
 
@@ -67,6 +72,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
+import org.apache.qpid.server.configuration.IllegalConfigurationException;
 import org.apache.qpid.server.configuration.updater.TaskExecutor;
 import org.apache.qpid.server.configuration.updater.TaskExecutorImpl;
 import org.apache.qpid.server.logging.EventLogger;
@@ -86,8 +92,17 @@ import org.apache.qpid.test.utils.UnitTestBase;
 
 class AbstractLoggerTest extends UnitTestBase
 {
+    private static final int TIMEOUT_SECONDS = 5;
+    private static final int INVALID_SOCKET_PORT = 0;
+    private static final int MANAGEMENT_REMOTE_PORT = 12345;
+    private static final int STOP_ATTEMPTS_WITH_RETRY = 2;
+    private static final int STOP_ATTEMPTS_WITH_TWO_RETRIES = 3;
+    private static final int ROLLBACK_ATTEMPTS_WITH_RETRY = 2;
+
     private static final Logger ROOT_LOGGER = (Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME);
 
+    private final Set<Appender<ILoggingEvent>> _failAfterInitialization =
+            Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<AbstractLogger<?>> _loggers = new ArrayList<>();
     private final List<Appender<ILoggingEvent>> _appenders = new ArrayList<>();
     private TaskExecutor _taskExecutor;
@@ -110,6 +125,16 @@ class AbstractLoggerTest extends UnitTestBase
     {
         try
         {
+            for (final Appender<ILoggingEvent> appender : _appenders)
+            {
+                if (appender instanceof DeferredAppender)
+                {
+                    final DeferredAppender deferred = (DeferredAppender) appender;
+                    deferred.stop();
+                    deferred._firstCleanup.complete(null);
+                    deferred._retryCleanup.complete(null);
+                }
+            }
             for (final AbstractLogger<?> logger : _loggers)
             {
                 logger.delete();
@@ -127,6 +152,340 @@ class AbstractLoggerTest extends UnitTestBase
             }
             _taskExecutor.stopImmediately();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,silent", "true,silent", "false,throw", "true,throw", "false,partial", "true,partial"})
+    void initialStartFailureRollsBack(final boolean virtualHost, final String mode)
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        final IllegalStateException failure = new IllegalStateException("Startup failed");
+        doAnswer(invocation ->
+        {
+            if ("partial".equals(mode))
+            {
+                invocation.callRealMethod();
+            }
+            if (!"silent".equals(mode))
+            {
+                throw failure;
+            }
+            return null;
+        }).when(appender).start();
+        final AbstractLogger<?> logger = virtualHost ? createVirtualHostLogger(appender) :
+                createBrokerLogger(List.of(appender));
+        final StartupAppender startup = spy(new StartupAppender());
+        startup.setContext(ROOT_LOGGER.getLoggerContext());
+        startup.start();
+        ROOT_LOGGER.addAppender(startup);
+        try
+        {
+            logger.open();
+
+            assertEquals(State.ERRORED, logger.getState());
+            assertNull(logger.getAppender());
+            assertFalse(ROOT_LOGGER.isAttached(appender));
+            assertFalse(appender.isStarted());
+            verify(appender).stop();
+            verify(startup, never()).replayAccumulatedEvents(appender);
+        }
+        finally
+        {
+            ROOT_LOGGER.detachAppender(startup);
+            startup.stop();
+        }
+    }
+
+    @Test
+    void failedCreationDeletesTheLogger()
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        doAnswer(invocation -> null).when(appender).start();
+        final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(appender));
+
+        assertThrows(IllegalConfigurationException.class, logger::create);
+
+        assertEquals(State.DELETED, logger.getState());
+        assertFalse(ROOT_LOGGER.isAttached(appender));
+        verify(appender).stop();
+    }
+
+    @Test
+    void factoryStartedAppenderIsNotStartedTwice()
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        appender.start();
+        final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(appender));
+
+        logger.open();
+
+        assertEquals(State.ACTIVE, logger.getState());
+        assertSame(appender, logger.getAppender());
+        verify(appender).start();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stopDuringInitialStartPreventsAttachment(final boolean duringFactory) throws Exception
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        if (!duringFactory)
+        {
+            doAnswer(invocation ->
+            {
+                entered.countDown();
+                assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+                return invocation.callRealMethod();
+            }).when(appender).start();
+        }
+        final AbstractBrokerLogger<?> logger = new AbstractBrokerLogger(
+                Map.of(ConfiguredObject.NAME, getTestName()), _broker)
+        {
+            @Override
+            protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
+            {
+                if (duringFactory)
+                {
+                    entered.countDown();
+                    assertDoesNotThrow(() -> assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)));
+                }
+                return appender;
+            }
+        };
+        _loggers.add(logger);
+        _appenders.add(appender);
+        final CompletableFuture<Void> open = logger.openAsync();
+        try
+        {
+            assertTrue(entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            logger.stopLogging();
+            assertNull(logger.getAppender());
+            verify(appender, never()).stop();
+        }
+        finally
+        {
+            release.countDown();
+            open.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertEquals(State.ERRORED, logger.getState());
+        assertFalse(ROOT_LOGGER.isAttached(appender));
+        assertFalse(appender.isStarted());
+        verify(appender).stop();
+    }
+
+    @Test
+    void failedSocketStartupRestoresContextPropertiesAndCanRetry()
+    {
+        final Context context = ROOT_LOGGER.getLoggerContext();
+        final String key = getTestClassName() + "." + getTestName();
+        context.putProperty(key, "original");
+        final BrokerLogbackSocketLoggerImpl logger = new BrokerLogbackSocketLoggerImpl(
+                Map.of(ConfiguredObject.NAME, getTestName(), BrokerLogbackSocketLogger.PORT, INVALID_SOCKET_PORT,
+                        BrokerLogbackSocketLogger.REMOTE_HOST, "127.0.0.1",
+                        BrokerLogbackSocketLogger.CONTEXT_PROPERTIES, Map.of(key, "attempt")), _broker);
+        _loggers.add(logger);
+        try
+        {
+            logger.open();
+            assertEquals(State.ERRORED, logger.getState());
+            assertNull(logger.getAppender());
+            assertEquals("original", context.getProperty(key));
+
+            logger.setAttributes(Map.of(BrokerLogbackSocketLogger.PORT, findFreePort()));
+            logger.open();
+            assertEquals(State.ACTIVE, logger.getState());
+            assertTrue(logger.getAppender().isStarted());
+            assertEquals("attempt", context.getProperty(key));
+            logger.delete();
+            assertEquals("original", context.getProperty(key));
+        }
+        finally
+        {
+            context.putProperty(key, null);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stopDuringPostCommitWaitsUntilPublicationFinishes(final boolean delete) throws Exception
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        final Runnable postCommit = mock(Runnable.class);
+        final AtomicReference<CompletableFuture<Void>> deletion = new AtomicReference<>();
+        final AbstractBrokerLogger<?> logger = new AbstractBrokerLogger(
+                Map.of(ConfiguredObject.NAME, getTestName()), _broker)
+        {
+            @Override
+            protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
+            {
+                return appender;
+            }
+
+            @Override
+            protected void configureAppenderInstance(final Context context, final Appender candidate)
+            {
+                addAppenderPostCommit(candidate, () ->
+                {
+                    postCommit.run();
+                    if (delete)
+                    {
+                        deletion.set(deleteAsync());
+                        assertFalse(deletion.get().isDone());
+                    }
+                    else
+                    {
+                        assertDoesNotThrow(() -> CompletableFuture.runAsync(this::stopLogging)
+                                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+                    }
+                    verify(appender, never()).stop();
+                });
+            }
+        };
+        _loggers.add(logger);
+        _appenders.add(appender);
+
+        logger.open();
+        if (delete)
+        {
+            deletion.get().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertEquals(State.DELETED, logger.getState());
+        }
+        else
+        {
+            assertEquals(State.ERRORED, logger.getState());
+        }
+        assertFalse(ROOT_LOGGER.isAttached(appender));
+        assertFalse(appender.isStarted());
+        verify(postCommit).run();
+        verify(appender).stop();
+    }
+
+    @Test
+    void cancellingSocketReplacementDoesNotRestoreStoppedLoggerProperties()
+    {
+        final Context context = ROOT_LOGGER.getLoggerContext();
+        final String key = getTestClassName() + "." + getTestName();
+        context.putProperty(key, "original");
+        final AtomicBoolean first = new AtomicBoolean(true);
+        final BrokerLogbackSocketLoggerImpl logger = new BrokerLogbackSocketLoggerImpl(
+                Map.of(ConfiguredObject.NAME, getTestName(), BrokerLogbackSocketLogger.PORT, findFreePort(),
+                        BrokerLogbackSocketLogger.REMOTE_HOST, "127.0.0.1",
+                        BrokerLogbackSocketLogger.CONTEXT_PROPERTIES, Map.of(key, "attempt")), _broker)
+        {
+            @Override
+            protected void postResolveChildren()
+            {
+                super.postResolveChildren();
+                if (first.getAndSet(false))
+                {
+                    throw new IllegalStateException("Open failed after successful socket initialization");
+                }
+            }
+
+            @Override
+            protected void configureAppenderInstance(final Context loggerContext,
+                                                     final Appender<ILoggingEvent> appender)
+            {
+                super.configureAppenderInstance(loggerContext, appender);
+                if (!first.get())
+                {
+                    stopLogging();
+                }
+            }
+        };
+        _loggers.add(logger);
+        try
+        {
+            logger.open();
+            assertEquals(State.ERRORED, logger.getState());
+            assertEquals("attempt", context.getProperty(key));
+            logger.open();
+            assertNull(logger.getAppender());
+            assertEquals("original", context.getProperty(key));
+        }
+        finally
+        {
+            logger.stopLogging();
+            context.putProperty(key, null);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void deletionRequestedDuringInitialStartWaitsForCleanup(final boolean cleanupFails, final boolean anonymous)
+            throws Exception
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(appender));
+        final AtomicReference<CompletableFuture<Void>> deletion = new AtomicReference<>();
+        final AtomicReference<Subject> completionSubject = new AtomicReference<>();
+        final Subject requester = anonymous ? null : createManagementSubject("deleting-admin");
+        final Subject publisher = createManagementSubject("starting-admin");
+        final IllegalStateException failure = new IllegalStateException("Initial cleanup failed");
+        final AtomicBoolean fail = new AtomicBoolean(cleanupFails);
+        doAnswer(invocation ->
+        {
+            if (fail.get())
+            {
+                throw failure;
+            }
+            return invocation.callRealMethod();
+        }).when(appender).stop();
+        doAnswer(invocation ->
+        {
+            deletion.set(SubjectExecutionContext.withSubjectUnchecked(requester, logger::deleteAsync));
+            deletion.get().whenComplete((result, error) ->
+                    completionSubject.set(SubjectExecutionContext.currentSubject()));
+            assertFalse(deletion.get().isDone());
+            assertFalse(ROOT_LOGGER.isAttached(appender));
+            return invocation.callRealMethod();
+        }).when(appender).start();
+
+        SubjectExecutionContext.withSubject(publisher, logger::open);
+        try
+        {
+            if (cleanupFails)
+            {
+                assertSame(failure, assertThrows(ExecutionException.class,
+                        () -> deletion.get().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
+                assertFalse(logger.getState() == State.DELETED);
+                fail.set(false);
+                SubjectExecutionContext.withSubject(requester, logger::delete);
+            }
+            else
+            {
+                deletion.get().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            assertEquals(State.DELETED, logger.getState());
+            assertEquals(anonymous ? null : "deleting-admin", logger.getLastUpdatedBy());
+            assertSame(requester, completionSubject.get());
+            assertFalse(appender.isStarted());
+            assertFalse(ROOT_LOGGER.isAttached(appender));
+        }
+        finally
+        {
+            fail.set(false);
+        }
+    }
+
+    @Test
+    void initialStartErrorStillCleansUpAndPreservesTheError()
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        final AssertionError failure = new AssertionError("Start failed after acquiring resources");
+        doAnswer(invocation ->
+        {
+            invocation.callRealMethod();
+            throw failure;
+        }).when(appender).start();
+        final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(appender));
+
+        assertSame(failure, assertThrows(AssertionError.class, logger::open));
+        assertFalse(appender.isStarted());
+        assertNull(logger.getAppender());
+        verify(appender).stop();
     }
 
     @Test
@@ -194,14 +553,14 @@ class AbstractLoggerTest extends UnitTestBase
         doAnswer(invocation ->
         {
             stopping.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS), "Concurrent stop did not return");
+            assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Concurrent stop did not return");
             return invocation.callRealMethod();
         }).when(appender).stop();
 
         final CompletableFuture<Void> firstStop = CompletableFuture.runAsync(logger::stopLogging);
         try
         {
-            assertTrue(stopping.await(5, TimeUnit.SECONDS), "Appender did not start stopping");
+            assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Appender did not start stopping");
             assertFalse(ROOT_LOGGER.isAttached(appender));
             assertNull(logger.getAppender());
             logger.stopLogging();
@@ -209,7 +568,7 @@ class AbstractLoggerTest extends UnitTestBase
         finally
         {
             release.countDown();
-            firstStop.get(5, TimeUnit.SECONDS);
+            firstStop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
         verify(appender).stop();
     }
@@ -242,7 +601,7 @@ class AbstractLoggerTest extends UnitTestBase
         logger.stopLogging();
 
         assertFalse(appender.isStarted());
-        verify(appender, times(2)).stop();
+        verify(appender, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
     }
 
     @ParameterizedTest
@@ -268,7 +627,7 @@ class AbstractLoggerTest extends UnitTestBase
         assertNull(logger.getAppender());
         assertFalse(ROOT_LOGGER.isAttached(appender));
         assertFalse(appender.isStarted());
-        verify(appender, times(2)).stop();
+        verify(appender, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
     }
 
     @ParameterizedTest
@@ -283,7 +642,7 @@ class AbstractLoggerTest extends UnitTestBase
         doAnswer(invocation ->
         {
             stopping.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS), "Stop was not released");
+            assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Stop was not released");
             if (fails)
             {
                 throw failure;
@@ -295,10 +654,10 @@ class AbstractLoggerTest extends UnitTestBase
         final CompletableFuture<Void> stop = CompletableFuture.runAsync(logger::stopLogging);
         try
         {
-            assertTrue(stopping.await(5, TimeUnit.SECONDS), "Appender did not start stopping");
+            assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Appender did not start stopping");
             final CompletableFuture<Void> deletion = logger.deleteAsync();
             assertEquals(State.ACTIVE, CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
-                    .get(5, TimeUnit.SECONDS));
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             assertFalse(deletion.isDone(), "Deletion must wait for the outstanding stop");
             assertEquals(State.ACTIVE, logger.getDesiredState());
             assertNull(logger.getAppender());
@@ -308,19 +667,19 @@ class AbstractLoggerTest extends UnitTestBase
             if (fails)
             {
                 assertSame(failure, assertThrows(ExecutionException.class, () ->
-                        stop.get(5, TimeUnit.SECONDS)).getCause());
+                        stop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
                 assertSame(failure, assertThrows(ExecutionException.class, () ->
-                        deletion.get(5, TimeUnit.SECONDS)).getCause());
+                        deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
                 assertEquals(State.ACTIVE, logger.getState());
                 assertEquals(State.ACTIVE, logger.getDesiredState());
                 assertTrue(appender.isStarted());
                 logger.delete();
-                verify(appender, times(2)).stop();
+                verify(appender, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
             }
             else
             {
-                stop.get(5, TimeUnit.SECONDS);
-                deletion.get(5, TimeUnit.SECONDS);
+                stop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 verify(appender).stop();
             }
 
@@ -330,7 +689,7 @@ class AbstractLoggerTest extends UnitTestBase
         finally
         {
             release.countDown();
-            stop.handle((result, error) -> null).get(5, TimeUnit.SECONDS);
+            stop.handle((result, error) -> null).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 
@@ -355,7 +714,7 @@ class AbstractLoggerTest extends UnitTestBase
         doAnswer(invocation ->
         {
             stopping.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS), "Stop was not released");
+            assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Stop was not released");
             if (fails)
             {
                 throw failure;
@@ -377,35 +736,39 @@ class AbstractLoggerTest extends UnitTestBase
                 }));
         try
         {
-            assertTrue(stopping.await(5, TimeUnit.SECONDS), "Appender did not start stopping");
+            assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Appender did not start stopping");
             final CompletableFuture<Void> deletion = SubjectExecutionContext
                     .withSubjectUnchecked(requester, logger::deleteAsync);
             final CompletableFuture<Subject> completionSubject = deletion.handle((result, error) ->
                     SubjectExecutionContext.currentSubject());
             assertEquals(State.ACTIVE,
-                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor).get(5, TimeUnit.SECONDS));
+                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             assertFalse(deletion.isDone(), "Deletion must wait for the outstanding stop");
             release.countDown();
+            // A waiter on deletion itself can run its dependent callbacks, so await the observer first.
+            assertSame(requester, completionSubject.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
             if (fails)
             {
                 assertSame(failure, assertThrows(ExecutionException.class, () ->
-                        stop.get(5, TimeUnit.SECONDS)).getCause());
+                        stop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
             }
             else
             {
-                stop.get(5, TimeUnit.SECONDS);
+                stop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
             assertEquals(fails ? State.ACTIVE : State.DELETED,
-                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor).get(5, TimeUnit.SECONDS));
+                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             if (fails)
             {
                 assertSame(failure, assertThrows(ExecutionException.class, () ->
-                        deletion.get(5, TimeUnit.SECONDS)).getCause());
+                        deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
             }
             else
             {
-                deletion.get(5, TimeUnit.SECONDS);
+                deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 assertEquals(anonymous ? null : "deleting-admin", logger.getLastUpdatedBy());
             }
             final List<String> messages = audit.getLogMessages().stream().map(Object::toString)
@@ -414,12 +777,11 @@ class AbstractLoggerTest extends UnitTestBase
             assertTrue(messages.get(0).startsWith(expectedActor), messages.toString());
             assertTrue(messages.get(0).endsWith(" : Delete : " + (fails ? "FAILURE" : "SUCCESS")),
                     messages.toString());
-            assertSame(requester, completionSubject.get(5, TimeUnit.SECONDS));
         }
         finally
         {
             release.countDown();
-            stop.handle((result, error) -> null).get(5, TimeUnit.SECONDS);
+            stop.handle((result, error) -> null).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 
@@ -427,7 +789,7 @@ class AbstractLoggerTest extends UnitTestBase
     @ValueSource(booleans = {false, true})
     void deletionObservesRetiredOrRejectedAppenderCleanup(final boolean rejected) throws Exception
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = rejected
                 ? createAppenderThatStartsThenThrows()
                 : spy(new ListAppender<ILoggingEvent>());
@@ -440,7 +802,7 @@ class AbstractLoggerTest extends UnitTestBase
         doThrow(failure).doAnswer(invocation ->
         {
             stopping.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS), "Pending cleanup was not released");
+            assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Pending cleanup was not released");
             throw failure;
         }).doCallRealMethod().when(pending).stop();
         logger.open();
@@ -450,17 +812,18 @@ class AbstractLoggerTest extends UnitTestBase
         final CompletableFuture<Void> stop = CompletableFuture.runAsync(logger::stopLogging);
         try
         {
-            assertTrue(stopping.await(5, TimeUnit.SECONDS), "Pending cleanup was not retried");
+            assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Pending cleanup was not retried");
             final CompletableFuture<Void> deletion = logger.deleteAsync();
             assertEquals(State.ERRORED,
-                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor).get(5, TimeUnit.SECONDS));
+                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             assertFalse(deletion.isDone());
             release.countDown();
 
             assertSame(failure, assertThrows(ExecutionException.class, () ->
-                    stop.get(5, TimeUnit.SECONDS)).getCause());
+                    stop.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
             assertSame(failure, assertThrows(ExecutionException.class, () ->
-                    deletion.get(5, TimeUnit.SECONDS)).getCause());
+                    deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
             assertEquals(State.ERRORED, logger.getState());
             assertEquals(State.ACTIVE, logger.getDesiredState());
             assertFalse(active.isStarted());
@@ -471,12 +834,12 @@ class AbstractLoggerTest extends UnitTestBase
             assertEquals(State.DELETED, logger.getState());
             assertFalse(pending.isStarted());
             verify(active).stop();
-            verify(pending, times(3)).stop();
+            verify(pending, times(STOP_ATTEMPTS_WITH_TWO_RETRIES)).stop();
         }
         finally
         {
             release.countDown();
-            stop.handle((result, error) -> null).get(5, TimeUnit.SECONDS);
+            stop.handle((result, error) -> null).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 
@@ -490,14 +853,14 @@ class AbstractLoggerTest extends UnitTestBase
         {
             final CompletableFuture<Void> deletion = logger.deleteAsync();
             deletionResult.complete(deletion.thenRun(() -> assertDoesNotThrow(() ->
-                    CompletableFuture.runAsync(logger::stopLogging).get(5, TimeUnit.SECONDS))));
+                    CompletableFuture.runAsync(logger::stopLogging).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))));
             assertFalse(deletion.isDone(), "Reentrant deletion must observe the current stop");
             return invocation.callRealMethod();
         }).doCallRealMethod().when(appender).stop();
         logger.open();
 
-        CompletableFuture.runAsync(logger::stopLogging, _taskExecutor).get(5, TimeUnit.SECONDS);
-        deletionResult.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        CompletableFuture.runAsync(logger::stopLogging, _taskExecutor).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        deletionResult.get(TIMEOUT_SECONDS, TimeUnit.SECONDS).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
         assertEquals(State.DELETED, logger.getState());
         assertFalse(appender.isStarted());
@@ -515,7 +878,7 @@ class AbstractLoggerTest extends UnitTestBase
         doThrow(new IllegalStateException("Stop failed")).doAnswer(invocation ->
         {
             stopping.countDown();
-            assertTrue(release.await(5, TimeUnit.SECONDS), "Concurrent retry did not return");
+            assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Concurrent retry did not return");
             return invocation.callRealMethod();
         }).when(appender).stop();
         logger.open();
@@ -524,18 +887,18 @@ class AbstractLoggerTest extends UnitTestBase
         final CompletableFuture<Void> retry = CompletableFuture.runAsync(logger::stopLogging);
         try
         {
-            assertTrue(stopping.await(5, TimeUnit.SECONDS), "Pending appender was not retried");
+            assertTrue(stopping.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Pending appender was not retried");
             assertNull(logger.getAppender());
             logger.stopLogging();
         }
         finally
         {
             release.countDown();
-            retry.get(5, TimeUnit.SECONDS);
+            retry.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
 
         assertFalse(appender.isStarted());
-        verify(appender, times(2)).stop();
+        verify(appender, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
     }
 
     @Test
@@ -560,7 +923,7 @@ class AbstractLoggerTest extends UnitTestBase
     @Test
     void retryReleasesPreviouslyOwnedAppender()
     {
-        final ListAppender<ILoggingEvent> firstAppender = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> firstAppender = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> secondAppender = spy(new ListAppender<ILoggingEvent>());
         doAnswer(invocation ->
         {
@@ -587,7 +950,7 @@ class AbstractLoggerTest extends UnitTestBase
     @ValueSource(booleans = {false, true})
     void retryCleansUpBeforeConstructingAppender(final boolean failedStop)
     {
-        final ListAppender<ILoggingEvent> original = failedStop ? createAppenderThatStartsThenThrows() :
+        final ListAppender<ILoggingEvent> original = failedStop ? createAppenderAfterWhichOpenFails() :
                 spy(new ListAppender<ILoggingEvent>());
         if (!failedStop)
         {
@@ -610,6 +973,16 @@ class AbstractLoggerTest extends UnitTestBase
         final Map<String, Object> attributes = Map.of(ConfiguredObject.NAME, getTestName());
         final AbstractBrokerLogger<?> logger = new AbstractBrokerLogger(attributes, _broker)
         {
+            @Override
+            protected void postResolveChildren()
+            {
+                super.postResolveChildren();
+                if (_failAfterInitialization.remove(getAppender()))
+                {
+                    throw new IllegalStateException("Open failed after appender initialization");
+                }
+            }
+
             @Override
             protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
             {
@@ -653,7 +1026,7 @@ class AbstractLoggerTest extends UnitTestBase
 
             assertEquals(State.DELETED, logger.getState());
             assertFalse(replacement.isStarted());
-            verify(original, times(failedStop ? 3 : 2)).stop();
+            verify(original, times(STOP_ATTEMPTS_WITH_TWO_RETRIES)).stop();
             verify(replacement).stop();
         }
         finally
@@ -688,13 +1061,13 @@ class AbstractLoggerTest extends UnitTestBase
         logger.delete();
 
         assertFalse(appender.isStarted());
-        verify(appender, times(2)).stop();
+        verify(appender, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
     }
 
     @Test
     void failedRetirementKeepsReplacementUsableAndCanBeRetried()
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         final Logger eventLogger = createIncludedEventLogger(logger);
@@ -719,14 +1092,14 @@ class AbstractLoggerTest extends UnitTestBase
         assertFalse(original.isStarted());
         assertFalse(replacement.isStarted());
         assertNull(logger.getAppender());
-        verify(original, times(2)).stop();
+        verify(original, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
         verify(replacement).stop();
     }
 
     @Test
     void retryInstallsReplacementAfterLogbackDetachesOriginal()
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         final Logger eventLogger = createIncludedEventLogger(logger);
@@ -744,7 +1117,7 @@ class AbstractLoggerTest extends UnitTestBase
         assertEquals(State.ACTIVE, logger.getState());
         assertSame(replacement, logger.getAppender());
         assertTrue(replacement.isStarted());
-        verify(original).stop();
+        verify(original, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
 
         final ILoggingEvent event = new LoggingEvent(getTestClassName(), eventLogger, Level.INFO,
                 "Event after retry", null, null);
@@ -755,7 +1128,7 @@ class AbstractLoggerTest extends UnitTestBase
     @Test
     void loggingContinuesWhileReplacementAttachmentIsBlocked() throws Exception
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final CountDownLatch attaching = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         final ListAppender<ILoggingEvent> replacement = new ListAppender<>()
@@ -768,7 +1141,7 @@ class AbstractLoggerTest extends UnitTestBase
                     // Logback checks for duplicates before publishing the appender to its dispatch snapshot.
                     assertTrue(Thread.holdsLock(ROOT_LOGGER), "Expected comparison during appender attachment");
                     attaching.countDown();
-                    assertDoesNotThrow(() -> assertTrue(release.await(5, TimeUnit.SECONDS),
+                    assertDoesNotThrow(() -> assertTrue(release.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
                             "Appender attachment was not released"));
                 }
                 return this == object;
@@ -791,13 +1164,13 @@ class AbstractLoggerTest extends UnitTestBase
         final CompletableFuture<Void> retry = logger.openAsync();
         try
         {
-            assertTrue(attaching.await(5, TimeUnit.SECONDS), "Retry did not reach appender attachment");
-            CompletableFuture.runAsync(() -> eventLogger.callAppenders(during)).get(5, TimeUnit.SECONDS);
+            assertTrue(attaching.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Retry did not reach appender attachment");
+            CompletableFuture.runAsync(() -> eventLogger.callAppenders(during)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
         finally
         {
             release.countDown();
-            retry.get(5, TimeUnit.SECONDS);
+            retry.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
 
         final ILoggingEvent after = new LoggingEvent(getTestClassName(), eventLogger, Level.INFO,
@@ -812,7 +1185,7 @@ class AbstractLoggerTest extends UnitTestBase
     @ValueSource(booleans = {false, true})
     void failedReplacementKeepsOriginalAppender(final boolean throwsOnStart)
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         final Logger eventLogger = createIncludedEventLogger(logger);
@@ -845,7 +1218,7 @@ class AbstractLoggerTest extends UnitTestBase
     @ValueSource(booleans = {false, true})
     void failedReplacementCleanupCanBeRetried(final boolean throwsOnStart)
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         final IllegalStateException startFailure = new IllegalStateException("Replacement start failed");
@@ -877,14 +1250,14 @@ class AbstractLoggerTest extends UnitTestBase
         assertFalse(original.isStarted());
         assertFalse(replacement.isStarted());
         verify(original).stop();
-        verify(replacement, times(2)).stop();
+        verify(replacement, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
     }
 
     @ParameterizedTest
     @CsvSource({"false, false", "false, true", "true, false", "true, true"})
     void stopAttemptsAllPendingAppendersAndReportsFailures(final boolean sameFailure, final boolean throwError)
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = createAppenderThatStartsThenThrows();
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         final Throwable originalFailure = throwError
@@ -914,22 +1287,23 @@ class AbstractLoggerTest extends UnitTestBase
         assertTrue(original.isStarted());
         assertTrue(replacement.isStarted());
         verify(original).stop();
-        verify(replacement, times(2)).stop();
+        verify(replacement, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
 
         logger.stopLogging();
         logger.stopLogging();
 
         assertFalse(original.isStarted());
         assertFalse(replacement.isStarted());
-        verify(original, times(2)).stop();
-        verify(replacement, times(3)).stop();
+        verify(original, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
+        verify(replacement, times(STOP_ATTEMPTS_WITH_TWO_RETRIES)).stop();
     }
 
     @Test
     void cleanupTracksAppendersByIdentity()
     {
-        final EqualAppender original = new EqualAppender();
-        final EqualAppender replacement = new EqualAppender();
+        final EqualAppender original = new EqualAppender(false);
+        final EqualAppender replacement = new EqualAppender(true);
+        _failAfterInitialization.add(original);
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         assertEquals(original, replacement);
         logger.open();
@@ -941,19 +1315,20 @@ class AbstractLoggerTest extends UnitTestBase
 
         assertFalse(original.isStarted());
         assertFalse(replacement.isStarted());
-        assertEquals(2, original._stopAttempts);
-        assertEquals(2, replacement._stopAttempts);
+        assertEquals(STOP_ATTEMPTS_WITH_RETRY, original._stopAttempts);
+        assertEquals(STOP_ATTEMPTS_WITH_RETRY, replacement._stopAttempts);
     }
 
     @Test
     void stopDuringReplacementStartupDiscardsReplacement()
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         doAnswer(invocation ->
         {
-            assertDoesNotThrow(() -> CompletableFuture.runAsync(logger::stopLogging).get(5, TimeUnit.SECONDS));
+            assertDoesNotThrow(() -> CompletableFuture.runAsync(logger::stopLogging)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             return invocation.callRealMethod();
         }).when(replacement).start();
 
@@ -972,12 +1347,13 @@ class AbstractLoggerTest extends UnitTestBase
     @Test
     void cancelledReplacementCleanupCanBeRetried()
     {
-        final ListAppender<ILoggingEvent> original = createAppenderThatStartsThenThrows();
+        final ListAppender<ILoggingEvent> original = createAppenderAfterWhichOpenFails();
         final ListAppender<ILoggingEvent> replacement = spy(new ListAppender<ILoggingEvent>());
         final AbstractBrokerLogger<?> logger = createBrokerLogger(List.of(original, replacement));
         doAnswer(invocation ->
         {
-            assertDoesNotThrow(() -> CompletableFuture.runAsync(logger::stopLogging).get(5, TimeUnit.SECONDS));
+            assertDoesNotThrow(() -> CompletableFuture.runAsync(logger::stopLogging)
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
             return invocation.callRealMethod();
         }).when(replacement).start();
         doThrow(new IllegalStateException("Cancelled replacement cleanup failed"))
@@ -995,14 +1371,223 @@ class AbstractLoggerTest extends UnitTestBase
         assertFalse(original.isStarted());
         assertFalse(replacement.isStarted());
         verify(original).stop();
-        verify(replacement, times(2)).stop();
+        verify(replacement, times(STOP_ATTEMPTS_WITH_RETRY)).stop();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "false,false,true", "false,true,false", "false,true,true",
+            "true,false,false", "true,false,true", "true,true,false", "true,true,true"})
+    void deletionWaitsForDeferredCleanupAndCanRetryItsFailure(final boolean virtualHost,
+                                                              final boolean fails,
+                                                              final boolean anonymous) throws Exception
+    {
+        final DeferredAppender appender = new DeferredAppender();
+        final AbstractLogger<?> logger = virtualHost ? createVirtualHostLogger(appender) :
+                createBrokerLogger(List.of(appender));
+        final Subject requester = anonymous ? null : createManagementSubject("deleting-admin");
+        final Subject worker = createManagementSubject("logging-worker");
+        final IllegalStateException failure = new IllegalStateException("Deferred stop failed");
+        logger.open();
+
+        logger.stopLogging();
+        logger.stopLogging();
+        final CompletableFuture<Void> deletion = SubjectExecutionContext
+                .withSubjectUnchecked(requester, logger::deleteAsync);
+        final CompletableFuture<Subject> completionSubject = deletion.handle((result, error) ->
+                SubjectExecutionContext.currentSubject());
+        assertEquals(State.ACTIVE,
+                CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
+                        .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertFalse(deletion.isDone());
+        assertFalse(ROOT_LOGGER.isAttached(appender));
+        assertTrue(appender.isStarted());
+        assertEquals(1, appender._stopAttempts);
+
+        SubjectExecutionContext.withSubject(worker, () -> appender.finishCleanup(fails ? failure : null));
+
+        assertSame(requester, completionSubject.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        if (fails)
+        {
+            assertSame(failure, assertThrows(ExecutionException.class, () ->
+                    deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
+            assertEquals(State.ACTIVE, logger.getState());
+            assertTrue(appender.isStarted());
+            final CompletableFuture<Void> retry = SubjectExecutionContext
+                    .withSubjectUnchecked(requester, logger::deleteAsync);
+            assertEquals(State.ACTIVE,
+                    CompletableFuture.supplyAsync(logger::getState, _taskExecutor)
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertFalse(retry.isDone(), "A retry must observe its own completion, not the previous failed future");
+            assertEquals(STOP_ATTEMPTS_WITH_RETRY, appender._stopAttempts);
+            SubjectExecutionContext.withSubject(worker, () -> appender.finishCleanup(null));
+            retry.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        else
+        {
+            deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertEquals(State.DELETED, logger.getState());
+        assertEquals(anonymous ? null : "deleting-admin", logger.getLastUpdatedBy());
+        assertFalse(appender.isStarted());
+        logger.stopLogging();
+        assertEquals(fails ? STOP_ATTEMPTS_WITH_RETRY : 1, appender._stopAttempts);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deferredFailureCanBeRetriedByStopLoggingBeforeDeletion(final boolean virtualHost) throws Exception
+    {
+        final DeferredAppender appender = new DeferredAppender();
+        final AbstractLogger<?> logger = virtualHost ? createVirtualHostLogger(appender) :
+                createBrokerLogger(List.of(appender));
+        logger.open();
+        logger.stopLogging();
+        appender.finishCleanup(new AssertionError("Worker cleanup failed"));
+
+        logger.stopLogging();
+        logger.stopLogging();
+        assertEquals(STOP_ATTEMPTS_WITH_RETRY, appender._stopAttempts);
+        final CompletableFuture<Void> deletion = logger.deleteAsync();
+        CompletableFuture.runAsync(() ->
+        {
+        }, _taskExecutor).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertFalse(deletion.isDone());
+        appender.finishCleanup(null);
+        deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(State.DELETED, logger.getState());
+        assertEquals(STOP_ATTEMPTS_WITH_RETRY, appender._stopAttempts);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deletionRetainsDeferredCleanupOfRetiredAndRejectedAppenders(final boolean rejected) throws Exception
+    {
+        final DeferredAppender deferred = spy(new DeferredAppender());
+        final ListAppender<ILoggingEvent> other;
+        if (rejected)
+        {
+            other = createAppenderAfterWhichOpenFails();
+            doAnswer(invocation ->
+            {
+                invocation.callRealMethod();
+                throw new IllegalStateException("Replacement startup failed");
+            }).when(deferred).start();
+        }
+        else
+        {
+            other = new ListAppender<>();
+            _failAfterInitialization.add(deferred);
+        }
+        final AbstractBrokerLogger<?> logger = createBrokerLogger(rejected ? List.of(other, deferred) :
+                List.of(deferred, other));
+        logger.open();
+        logger.open();
+        assertSame(other, logger.getAppender());
+        assertEquals(1, deferred._stopAttempts);
+
+        final CompletableFuture<Void> deletion = logger.deleteAsync();
+        CompletableFuture.runAsync(() ->
+        {
+        }, _taskExecutor).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertFalse(deletion.isDone());
+        final IllegalStateException failure = new IllegalStateException("Retired or rejected cleanup failed");
+        deferred.finishCleanup(failure);
+        assertSame(failure, assertThrows(ExecutionException.class, () ->
+                deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
+        assertFalse(logger.getState() == State.DELETED);
+        assertTrue(deferred.isStarted());
+
+        final CompletableFuture<Void> retry = logger.deleteAsync();
+        CompletableFuture.runAsync(() ->
+        {
+        }, _taskExecutor).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertFalse(retry.isDone());
+        assertEquals(STOP_ATTEMPTS_WITH_RETRY, deferred._stopAttempts);
+        deferred.finishCleanup(null);
+        retry.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(State.DELETED, logger.getState());
+        assertFalse(other.isStarted());
+        assertFalse(deferred.isStarted());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deferredStartupRollbackRunsOnTheConfigurationThreadAndCanBeRetried(final boolean fails) throws Exception
+    {
+        final DeferredAppender appender = new DeferredAppender();
+        final AtomicInteger rollbacks = new AtomicInteger();
+        final AtomicReference<Thread> configurationThread = new AtomicReference<>();
+        final AtomicBoolean fail = new AtomicBoolean(fails);
+        final IllegalStateException failure = new IllegalStateException("Deferred startup rollback failed");
+        final Subject publisher = createManagementSubject("starting-admin");
+        final AbstractBrokerLogger<?> logger = new AbstractBrokerLogger(
+                Map.of(ConfiguredObject.NAME, getTestName()), _broker)
+        {
+            @Override
+            protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
+            {
+                return appender;
+            }
+
+            @Override
+            protected void configureAppenderInstance(final Context context, final Appender instance)
+            {
+                configurationThread.set(Thread.currentThread());
+                addAppenderRollback(instance, () ->
+                {
+                    assertSame(configurationThread.get(), Thread.currentThread());
+                    rollbacks.incrementAndGet();
+                    if (fail.get())
+                    {
+                        assertSame(publisher, SubjectExecutionContext.currentSubject());
+                        throw failure;
+                    }
+                });
+                instance.start();
+                throw new IllegalStateException("Startup failed after capturing rollback");
+            }
+        };
+        _loggers.add(logger);
+        _appenders.add(appender);
+        try
+        {
+            SubjectExecutionContext.withSubject(publisher, logger::open);
+            assertEquals(State.ERRORED, logger.getState());
+            assertEquals(0, rollbacks.get());
+            final CompletableFuture<Void> deletion = logger.deleteAsync();
+            CompletableFuture.runAsync(() ->
+            {
+            }, _taskExecutor).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertFalse(deletion.isDone());
+            CompletableFuture.runAsync(() -> appender.finishCleanup(null)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (fails)
+            {
+                assertSame(failure, assertThrows(ExecutionException.class, () ->
+                        deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).getCause());
+                assertFalse(logger.getState() == State.DELETED);
+                fail.set(false);
+                logger.delete();
+            }
+            else
+            {
+                deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            assertEquals(State.DELETED, logger.getState());
+            assertEquals(fails ? ROLLBACK_ATTEMPTS_WITH_RETRY : 1, rollbacks.get());
+            assertEquals(1, appender._stopAttempts,
+                    "A successful backend cleanup must not repeat after rollback fails");
+        }
+        finally
+        {
+            fail.set(false);
+        }
     }
 
     private Subject createManagementSubject(final String name)
     {
         final ManagementConnectionPrincipal connection = mock(ManagementConnectionPrincipal.class);
         when(connection.getName()).thenReturn(name + "-connection");
-        when(connection.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 12345));
+        when(connection.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", MANAGEMENT_REMOTE_PORT));
         when(connection.getSessionId()).thenReturn(name + "-session");
         return new Subject(false, Set.of(new AuthenticatedPrincipal(new UsernamePrincipal(name, null)), connection),
                 Set.of(), Set.of());
@@ -1015,6 +1600,13 @@ class AbstractLoggerTest extends UnitTestBase
         when(rule.asFilter()).thenReturn(new LoggerNameAndLevelFilter(eventLogger.getName(), Level.INFO));
         logger.addLogInclusionRule(rule);
         return eventLogger;
+    }
+
+    private ListAppender<ILoggingEvent> createAppenderAfterWhichOpenFails()
+    {
+        final ListAppender<ILoggingEvent> appender = spy(new ListAppender<ILoggingEvent>());
+        _failAfterInitialization.add(appender);
+        return appender;
     }
 
     private ListAppender<ILoggingEvent> createAppenderThatStartsThenThrows()
@@ -1034,6 +1626,16 @@ class AbstractLoggerTest extends UnitTestBase
         final Map<String, Object> attributes = Map.of(ConfiguredObject.NAME, getTestName());
         final AbstractBrokerLogger<?> logger = new AbstractBrokerLogger(attributes, _broker)
         {
+            @Override
+            protected void postResolveChildren()
+            {
+                super.postResolveChildren();
+                if (_failAfterInitialization.remove(getAppender()))
+                {
+                    throw new IllegalStateException("Open failed after appender initialization");
+                }
+            }
+
             @Override
             protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
             {
@@ -1073,15 +1675,51 @@ class AbstractLoggerTest extends UnitTestBase
         return logger;
     }
 
+    private static class DeferredAppender extends ListAppender<ILoggingEvent> implements AsyncAppenderCleanup
+    {
+        private final CompletableFuture<Void> _firstCleanup = new CompletableFuture<>();
+        private final CompletableFuture<Void> _retryCleanup = new CompletableFuture<>();
+        private int _stopAttempts;
+
+        @Override
+        public CompletableFuture<Void> stopAsync()
+        {
+            return ++_stopAttempts == 1 ? _firstCleanup : _retryCleanup;
+        }
+
+        private void finishCleanup(final Throwable failure)
+        {
+            final CompletableFuture<Void> completion = _stopAttempts == 1 ? _firstCleanup : _retryCleanup;
+            if (failure == null)
+            {
+                super.stop();
+                completion.complete(null);
+            }
+            else
+            {
+                completion.completeExceptionally(failure);
+            }
+        }
+    }
+
     private static class EqualAppender extends ListAppender<ILoggingEvent>
     {
+        private final boolean _failStart;
         private int _stopAttempts;
+
+        private EqualAppender(final boolean failStart)
+        {
+            _failStart = failStart;
+        }
 
         @Override
         public void start()
         {
             super.start();
-            throw new IllegalStateException("Appender start failed");
+            if (_failStart)
+            {
+                throw new IllegalStateException("Appender start failed");
+            }
         }
 
         @Override

@@ -22,6 +22,7 @@ package org.apache.qpid.server.logging.logback;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -89,22 +90,40 @@ public class BrokerMemoryLoggerImpl extends AbstractBrokerLogger<BrokerMemoryLog
     }
 
     @Override
-    protected Appender<ILoggingEvent> createAppenderInstance(Context context)
+    protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
     {
-        if (_logRecorder != null)
+        if (_logRecorder != null && getAppender() != null)
         {
             throw new IllegalStateException("RecordEventAppender is already created");
         }
-        RecordEventAppender appender =  new RecordEventAppender(getMaxRecords());
-        _logRecorder = new LogRecorder(appender);
-        return appender;
+        return new RecordEventAppender(getMaxRecords());
+    }
+
+    @Override
+    protected void configureAppenderInstance(final Context context, final Appender<ILoggingEvent> appender)
+    {
+        final LogRecorder previous = _logRecorder;
+        final LogRecorder recorder = new LogRecorder((RecordEventAppender) appender);
+        addAppenderCommit(appender, () -> _logRecorder = recorder);
+        addAppenderRollback(appender, () ->
+        {
+            if (_logRecorder == recorder)
+            {
+                _logRecorder = previous;
+            }
+        });
     }
 
     @Override
     public Collection<LogRecord> getLogEntries(long lastLogId)
     {
-        List<LogRecord> logRecords = new ArrayList<>();
-        for(LogRecord record : _logRecorder)
+        final LogRecorder recorder = _logRecorder;
+        if (recorder == null)
+        {
+            return Collections.emptyList();
+        }
+        final List<LogRecord> logRecords = new ArrayList<>();
+        for (final LogRecord record : recorder)
         {
             if (record.getId() > lastLogId)
             {

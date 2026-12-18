@@ -78,15 +78,6 @@ public class BrokerFileLoggerImpl extends AbstractBrokerLogger<BrokerFileLoggerI
     }
 
     @Override
-    protected void postResolveChildren()
-    {
-        _rolloverWatcher = new RolloverWatcher(getFileName());
-        _rolledPolicyExecutor = Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("RolledFileScanner-" + getName()));
-
-        super.postResolveChildren();
-    }
-
-    @Override
     protected void validateChange(ConfiguredObject<?> proxyForValidation, Set<String> changedAttributes)
     {
         super.validateChange(proxyForValidation, changedAttributes);
@@ -168,16 +159,6 @@ public class BrokerFileLoggerImpl extends AbstractBrokerLogger<BrokerFileLoggerI
     }
 
     @Override
-    public void stopLogging()
-    {
-        super.stopLogging();
-        if (_rolledPolicyExecutor != null)
-        {
-            _rolledPolicyExecutor.shutdown();
-        }
-    }
-
-    @Override
     public RollingPolicyDecorator.RolloverListener getRolloverListener()
     {
         return _rolloverWatcher;
@@ -190,21 +171,60 @@ public class BrokerFileLoggerImpl extends AbstractBrokerLogger<BrokerFileLoggerI
     }
 
     @Override
-    protected Appender<ILoggingEvent> createAppenderInstance(Context loggerContext)
+    protected Appender<ILoggingEvent> createAppenderInstance(final Context context)
     {
-        SystemConfig<?> systemConfig = getAncestor(SystemConfig.class);
-        _logbackStatusListener = new BrokerLoggerStatusListener(this,
-                                                                systemConfig,
-                                                                BROKER_FAIL_ON_LOGGER_IO_ERROR,
-                                                                IOException.class,
-                                                                IOError.class,
-                                                                RuntimeException.class);
-        _statusManager = loggerContext.getStatusManager();
-        _statusManager.add(_logbackStatusListener);
+        return new RollingFileAppender<>();
+    }
 
-        final RollingFileAppender<ILoggingEvent> appender = new RollingFileAppender<>();
-        AppenderUtils.configureRollingFileAppender(this, loggerContext, appender);
-        return appender;
+    @Override
+    protected void configureAppenderInstance(final Context context, final Appender<ILoggingEvent> appender)
+    {
+        final RolloverWatcher previousWatcher = _rolloverWatcher;
+        final ScheduledExecutorService previousExecutor = _rolledPolicyExecutor;
+        final RolloverWatcher watcher = new RolloverWatcher(getFileName());
+        final ScheduledExecutorService executor = createRolloverExecutor();
+        addAppenderCleanup(appender, executor::shutdown);
+        addAppenderCommit(appender, () ->
+        {
+            _rolloverWatcher = watcher;
+            _rolledPolicyExecutor = executor;
+        });
+        addAppenderRollback(appender, () ->
+        {
+            if (_rolloverWatcher == watcher)
+            {
+                _rolloverWatcher = previousWatcher;
+            }
+            if (_rolledPolicyExecutor == executor)
+            {
+                _rolledPolicyExecutor = previousExecutor;
+            }
+        });
+        final StatusListener previousListener = _logbackStatusListener;
+        final StatusManager manager = context.getStatusManager();
+        final StatusListener listener = new BrokerLoggerStatusListener(this, getAncestor(SystemConfig.class),
+                BROKER_FAIL_ON_LOGGER_IO_ERROR, IOException.class, IOError.class, RuntimeException.class);
+        addAppenderRollback(appender, () -> manager.remove(listener));
+        manager.add(listener);
+        addAppenderCommit(appender, () ->
+        {
+            _statusManager = manager;
+            _logbackStatusListener = listener;
+        });
+        addAppenderPostCommit(appender, () ->
+        {
+            if (previousListener != null)
+            {
+                manager.remove(previousListener);
+            }
+        });
+        AppenderUtils.configureRollingFileAppender(this, context, (RollingFileAppender<ILoggingEvent>) appender,
+                watcher, executor);
+    }
+
+    protected ScheduledExecutorService createRolloverExecutor()
+    {
+        return Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("RolledFileScanner-" + getName()));
     }
 
     @Override

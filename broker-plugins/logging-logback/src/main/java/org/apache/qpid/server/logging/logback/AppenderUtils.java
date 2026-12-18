@@ -21,28 +21,152 @@
 package org.apache.qpid.server.logging.logback;
 
 import java.io.File;
+import java.util.Objects;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import ch.qos.logback.classic.encoder.PatternLayoutEncoder;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
 import ch.qos.logback.core.Context;
+import ch.qos.logback.core.OutputStreamAppender;
+import ch.qos.logback.core.encoder.Encoder;
+import ch.qos.logback.core.encoder.LayoutWrappingEncoder;
 import ch.qos.logback.core.rolling.FixedWindowRollingPolicy;
 import ch.qos.logback.core.rolling.RollingFileAppender;
+import ch.qos.logback.core.rolling.RollingPolicy;
 import ch.qos.logback.core.rolling.RollingPolicyBase;
 import ch.qos.logback.core.rolling.SizeBasedTriggeringPolicy;
 import ch.qos.logback.core.rolling.TimeBasedRollingPolicy;
 import ch.qos.logback.core.rolling.TriggeringPolicy;
+import ch.qos.logback.core.spi.LifeCycle;
 import ch.qos.logback.core.util.FileSize;
 
 import org.apache.qpid.server.configuration.IllegalConfigurationException;
 
 public class AppenderUtils
 {
-    public static void configureRollingFileAppender(FileLoggerSettings fileLoggerSettings,
-                                                    Context loggerContext,
-                                                    RollingFileAppender<ILoggingEvent> appender)
+    static void addAppenderCleanup(final Appender<ILoggingEvent> appender,
+                                   final AppenderResources resources)
     {
-        String fileName = fileLoggerSettings.getFileName();
-        File file = new File(fileName);
+        final AtomicBoolean normalStop = new AtomicBoolean();
+        if (appender instanceof AsyncAppenderCleanup)
+        {
+            resources.addAsync(((AsyncAppenderCleanup) appender)::stopAsync);
+        }
+        else
+        {
+            resources.add(() ->
+            {
+                final boolean started = appender.isStarted();
+                appender.stop();
+                normalStop.set(started);
+            });
+        }
+        if (appender instanceof OutputStreamAppender)
+        {
+            final OutputStreamAppender<?> output = (OutputStreamAppender<?>) appender;
+            resources.add(() ->
+            {
+                if (!normalStop.get() && output.getOutputStream() != null)
+                {
+                    closePartialOutput(output);
+                }
+            });
+            resources.add(() ->
+            {
+                if (output.getEncoder() != null && (!normalStop.get() || output.getEncoder().isStarted()))
+                {
+                    output.getEncoder().stop();
+                }
+            });
+            resources.add(() ->
+            {
+                if (output.getEncoder() instanceof LayoutWrappingEncoder)
+                {
+                    final LayoutWrappingEncoder<?> encoder = (LayoutWrappingEncoder<?>) output.getEncoder();
+                    if (encoder.getLayout() != null && (!normalStop.get() || encoder.getLayout().isStarted()))
+                    {
+                        encoder.getLayout().stop();
+                    }
+                }
+            });
+        }
+        if (appender instanceof RollingFileAppender)
+        {
+            final RollingFileAppender<?> rolling = (RollingFileAppender<?>) appender;
+            resources.add(() ->
+            {
+                final RollingPolicy policy = rolling.getRollingPolicy();
+                if (policy != null && (!normalStop.get() || policy.isStarted()))
+                {
+                    policy.stop();
+                }
+            });
+            resources.add(() ->
+            {
+                final RollingPolicy policy = rolling.getRollingPolicy();
+                final RollingPolicy delegate = policy instanceof RollingPolicyDecorator
+                        ? ((RollingPolicyDecorator) policy).getDecorated() : policy;
+                if (delegate instanceof TimeBasedRollingPolicy)
+                {
+                    final LifeCycle naming = ((TimeBasedRollingPolicy<?>) delegate)
+                            .getTimeBasedFileNamingAndTriggeringPolicy();
+                    if (naming != null && naming.isStarted())
+                    {
+                        naming.stop();
+                    }
+                }
+            });
+            resources.add(() ->
+            {
+                if (rolling.getTriggeringPolicy() != null && rolling.getTriggeringPolicy().isStarted())
+                {
+                    rolling.getTriggeringPolicy().stop();
+                }
+            });
+        }
+    }
+
+    private static <E> void closePartialOutput(final OutputStreamAppender<E> appender)
+    {
+        final Encoder<E> encoder = appender.getEncoder();
+        appender.setEncoder(null);
+        try
+        {
+            appender.setOutputStream(null);
+        }
+        finally
+        {
+            appender.setEncoder(encoder);
+        }
+    }
+
+    public static void requireStarted(final LifeCycle component, final String description)
+    {
+        Objects.requireNonNull(component, "Startup component must not be null");
+        if (!component.isStarted())
+        {
+            throw new IllegalConfigurationException("Cannot start " + description);
+        }
+    }
+
+    public static void configureRollingFileAppender(final FileLoggerSettings settings,
+                                                    final Context context,
+                                                    final RollingFileAppender<ILoggingEvent> appender)
+    {
+        configureRollingFileAppender(settings, context, appender, settings.getRolloverListener(),
+                settings.getExecutorService());
+    }
+
+    static void configureRollingFileAppender(final FileLoggerSettings fileLoggerSettings,
+                                             final Context loggerContext,
+                                             final RollingFileAppender<ILoggingEvent> appender,
+                                             final RollingPolicyDecorator.RolloverListener listener,
+                                             final ScheduledExecutorService executor)
+    {
+        final String fileName = fileLoggerSettings.getFileName();
+        final File file = new File(fileName);
         if (file.getParentFile() != null)
         {
             file.getParentFile().mkdirs();
@@ -54,8 +178,8 @@ public class AppenderUtils
         appender.setAppend(true);
         appender.setContext(loggerContext);
 
-        TriggeringPolicy triggeringPolicy;
-        RollingPolicyBase rollingPolicy;
+        final TriggeringPolicy<ILoggingEvent> triggeringPolicy;
+        final RollingPolicyBase rollingPolicy;
         final String maxFileSizeAsString = String.valueOf(fileLoggerSettings.getMaxFileSize()) + "MB";
         if (fileLoggerSettings.isRollDaily())
         {
@@ -63,38 +187,42 @@ public class AppenderUtils
                     new DailyTriggeringPolicy<>(FileSize.valueOf(maxFileSizeAsString),
                             fileLoggerSettings.isRollOnRestart());
             dailyTriggeringPolicy.setContext(loggerContext);
-            TimeBasedRollingPolicy<ILoggingEvent> timeBasedRollingPolicy = new TimeBasedRollingPolicy<>();
+            final TimeBasedRollingPolicy<ILoggingEvent> timeBasedRollingPolicy = new TimeBasedRollingPolicy<>();
             timeBasedRollingPolicy.setMaxHistory(fileLoggerSettings.getMaxHistory());
             timeBasedRollingPolicy.setTimeBasedFileNamingAndTriggeringPolicy(dailyTriggeringPolicy);
-            timeBasedRollingPolicy.setFileNamePattern(fileName + ".%d{yyyy-MM-dd}.%i" + (fileLoggerSettings.isCompressOldFiles()
-                    ? ".gz"
-                    : ""));
+            timeBasedRollingPolicy.setFileNamePattern(fileName + ".%d{yyyy-MM-dd}.%i" +
+                    (fileLoggerSettings.isCompressOldFiles() ? ".gz" : ""));
             rollingPolicy = timeBasedRollingPolicy;
             triggeringPolicy = dailyTriggeringPolicy;
         }
         else
         {
-            SizeTriggeringPolicy sizeTriggeringPolicy = new SizeTriggeringPolicy(fileLoggerSettings.isRollOnRestart(), maxFileSizeAsString);
+            final SizeTriggeringPolicy sizeTriggeringPolicy =
+                    new SizeTriggeringPolicy(fileLoggerSettings.isRollOnRestart(), maxFileSizeAsString);
             sizeTriggeringPolicy.setContext(loggerContext);
-            SimpleRollingPolicy simpleRollingPolicy = new SimpleRollingPolicy(fileLoggerSettings.getMaxHistory());
-            simpleRollingPolicy.setFileNamePattern(fileName + ".%i" + (fileLoggerSettings.isCompressOldFiles() ? ".gz" : ""));
+            final SimpleRollingPolicy simpleRollingPolicy = new SimpleRollingPolicy(fileLoggerSettings.getMaxHistory());
+            simpleRollingPolicy.setFileNamePattern(fileName + ".%i" +
+                    (fileLoggerSettings.isCompressOldFiles() ? ".gz" : ""));
             rollingPolicy = simpleRollingPolicy;
             triggeringPolicy = sizeTriggeringPolicy;
         }
 
         rollingPolicy.setContext(loggerContext);
-        RollingPolicyDecorator decorator = new RollingPolicyDecorator(rollingPolicy, fileLoggerSettings.getRolloverListener(), fileLoggerSettings.getExecutorService());
+        final RollingPolicyDecorator decorator = new RollingPolicyDecorator(rollingPolicy, listener, executor);
         decorator.setParent(appender);
         appender.setRollingPolicy(decorator);
         appender.setTriggeringPolicy(triggeringPolicy);
         decorator.start();
+        requireStarted(decorator, "rolling policy");
         triggeringPolicy.start();
+        requireStarted(triggeringPolicy, "triggering policy");
 
         final PatternLayoutEncoder encoder = new PatternLayoutEncoder();
         encoder.setPattern(fileLoggerSettings.getLayout());
         encoder.setContext(loggerContext);
-        encoder.start();
         appender.setEncoder(encoder);
+        encoder.start();
+        requireStarted(encoder, "file encoder");
     }
 
     static void validateLogFilePermissions(final File file)
