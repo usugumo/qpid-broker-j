@@ -82,6 +82,7 @@ import org.apache.qpid.server.exchange.DefaultDestination;
 import org.apache.qpid.server.exchange.ExchangeDefaults;
 import org.apache.qpid.server.filter.AMQInvalidArgumentException;
 import org.apache.qpid.server.logging.EventLogger;
+import org.apache.qpid.server.logging.LoggerCleanup;
 import org.apache.qpid.server.logging.Outcome;
 import org.apache.qpid.server.logging.messages.MessageStoreMessages;
 import org.apache.qpid.server.logging.messages.VirtualHostMessages;
@@ -1817,10 +1818,7 @@ public abstract class AbstractVirtualHost<X extends AbstractVirtualHost<X>> exte
         closeNetworkConnectionScheduler();
         _eventLogger.message(VirtualHostMessages.CLOSE(getName()));
 
-        stopLogging(_virtualHostLoggersToClose);
-        _systemNodeRegistry.close();
-
-        closeConnectionLimiter();
+        stopLogging(_virtualHostLoggersToClose, _systemNodeRegistry::close, this::closeConnectionLimiter);
         return CompletableFuture.completedFuture(null);
     }
 
@@ -2654,8 +2652,7 @@ public abstract class AbstractVirtualHost<X extends AbstractVirtualHost<X>> exte
             stopPreferenceTaskExecutor();
             closePreferenceStore();
             setState(State.STOPPED);
-            stopLogging(loggers);
-            closeConnectionLimiter();
+            stopLogging(loggers, this::closeConnectionLimiter);
         }, getTaskExecutor());
     }
 
@@ -2686,12 +2683,9 @@ public abstract class AbstractVirtualHost<X extends AbstractVirtualHost<X>> exte
         }
     }
 
-    private void stopLogging(Collection<VirtualHostLogger> loggers)
+    private void stopLogging(final Collection<VirtualHostLogger> loggers, final Runnable... subsequentCleanup)
     {
-        for (VirtualHostLogger logger : loggers)
-        {
-            logger.stopLogging();
-        }
+        LoggerCleanup.stopLogging(loggers, VirtualHostLogger::stopLogging, subsequentCleanup);
     }
 
     private void deleteLinkRegistry()
@@ -3024,8 +3018,7 @@ public abstract class AbstractVirtualHost<X extends AbstractVirtualHost<X>> exte
             stopPreferenceTaskExecutor();
             closePreferenceStore();
             setState(State.ERRORED);
-            stopLogging(loggers);
-            closeConnectionLimiter();
+            stopLogging(loggers, this::closeConnectionLimiter);
         }, getTaskExecutor());
     }
 

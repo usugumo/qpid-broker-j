@@ -55,6 +55,7 @@ import org.apache.qpid.server.configuration.CommonProperties;
 import org.apache.qpid.server.configuration.IllegalConfigurationException;
 import org.apache.qpid.server.configuration.updater.TaskExecutor;
 import org.apache.qpid.server.configuration.updater.TaskExecutorImpl;
+import org.apache.qpid.server.logging.LoggerCleanup;
 import org.apache.qpid.server.logging.messages.BrokerMessages;
 import org.apache.qpid.server.model.port.AmqpPort;
 import org.apache.qpid.server.model.preferences.UserPreferences;
@@ -690,21 +691,14 @@ public class BrokerImpl extends AbstractContainer<BrokerImpl> implements Broker<
 
         _eventLogger.message(BrokerMessages.STOPPED());
 
-        try
+        LoggerCleanup.stopLogging(_brokerLoggersToClose, BrokerLogger::stopLogging, () ->
         {
-            for (BrokerLogger<?> logger : _brokerLoggersToClose)
-            {
-                logger.stopLogging();
-            }
-        }
-        finally
-        {
-            Runnable task = _parent.getOnContainerCloseTask();
-            if(task != null)
+            final Runnable task = _parent.getOnContainerCloseTask();
+            if (task != null)
             {
                 task.run();
             }
-        }
+        });
         return CompletableFuture.completedFuture(null);
 
     }
